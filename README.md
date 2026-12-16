@@ -1,7 +1,11 @@
- LitGPT Advanced Chat 
-Project link: https://dhunganapramod9-litgptt-app-ngzujr.streamlit.app/
+# Litgptt · LLM inference and streaming chat
 
-An advanced, feature-rich Streamlit application for interacting with Large Language Models using LitGPT. This application provides a modern chat interface with streaming responses, conversation history, and extensive customization options.
+[Chat demo](https://dhunganapramod9-litgptt-app-ngzujr.streamlit.app/) · [Decode benchmark](#decode-benchmark) · [CPU results](#cpu-smoke-test)
+
+Use the Streamlit app to chat with a local model, or run the standalone
+[benchmark](benchmark.py) to compare cached LitGPT decoding with Hugging Face
+`generate`. The benchmark reports throughput and token agreement so you can
+inspect how INT8 quantization changes both speed and output.
 
 ## ✨ Features
 
@@ -33,14 +37,15 @@ An advanced, feature-rich Streamlit application for interacting with Large Langu
 ## 🚀 Quick Start
 
 ### Prerequisites
-- Python 3.8 or higher
+- Python 3.12 recommended
 - CUDA-capable GPU (recommended) or CPU
 
 ### Installation
 
 1. **Clone or navigate to the project directory:**
    ```bash
-   cd litchat
+   git clone https://github.com/dhunganapramod9/Litgptt.git
+   cd Litgptt
    ```
 
 2. **Create a virtual environment:**
@@ -65,11 +70,11 @@ An advanced, feature-rich Streamlit application for interacting with Large Langu
 
 5. **Download a model (choose one):**
    ```bash
-   litgpt download --repo_id TinyLlama/TinyLlama-1.1B-Chat-v1.0
+   litgpt download TinyLlama/TinyLlama-1.1B-Chat-v1.0
    # or
-   litgpt download --repo_id microsoft/phi-2
+   litgpt download microsoft/phi-2
    # or
-   litgpt download --repo_id meta-llama/Llama-2-7b-chat-hf
+   litgpt download meta-llama/Llama-2-7b-chat-hf
    ```
 
 6. **Run the application:**
@@ -145,7 +150,7 @@ The application supports any model compatible with LitGPT, including:
 - **HuggingFaceH4/zephyr-7b-beta** - Fine-tuned conversational model
 
 To use a different model:
-1. Download it: `litgpt download --repo_id <model_name>`
+1. Download it: `litgpt download <model_name>`
 2. Add it to the model list in `app.py`
 3. Select it from the dropdown
 
@@ -187,7 +192,7 @@ Error: Model not found
 ```
 **Solution**: Download the model first:
 ```bash
-litgpt download --repo_id <model_name>
+litgpt download <model_name>
 ```
 
 ### Out of Memory
@@ -227,3 +232,60 @@ For issues related to:
 - **This Application**: Open an issue in the repository
 
 
+
+## Decode benchmark
+
+Run this independent experiment outside Streamlit. The chat UI uses LitGPT's
+generation API. Its wall clock includes rendering and prompt processing.
+
+Use a fresh Python 3.12 environment with a PyTorch 2.8.0 build for your device.
+For a CPU run on Linux x86-64:
+
+```bash
+python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+python -m pip install litgpt==0.5.11 transformers==4.56.2 pytest
+python -m pytest -q
+python -c "from huggingface_hub import snapshot_download; snapshot_download('EleutherAI/pythia-70m', local_dir='checkpoints/pythia-70m', allow_patterns=['config.json','tokenizer*.json','model.safetensors'])"
+litgpt convert_to_litgpt checkpoints/pythia-70m
+OMP_NUM_THREADS=2 python benchmark.py checkpoints/pythia-70m
+OMP_NUM_THREADS=2 python benchmark.py checkpoints/pythia-70m --int8 --trace decode.json
+```
+
+Both paths use the same input IDs, greedy decoding, batch size one and KV
+caching. LitGPT preallocates the cache and writes each new position in place.
+Each request overwrites the prompt and limits attention to the valid prefix.
+Hugging Face uses `generate(use_cache=True)`. Each path warms up once. Five
+alternating trials measure 63 tokens after the first of 64 generated tokens,
+with EOS stopping disabled. CUDA timings synchronize at both boundaries.
+The reported ratio divides median LitGPT throughput by median HF throughput.
+Profiling runs separately. Open the trace in a Chrome trace viewer.
+
+CPU INT8 uses PyTorch dynamic linear quantization against an FP32 baseline.
+The eager quantization API is deprecated, so use the tested PyTorch version.
+For an NVIDIA GPU use CUDA-enabled PyTorch and install bitsandbytes. CUDA
+INT8 uses LitGPT's bitsandbytes integration against an FP16 baseline.
+With Nsight Systems installed, run the captures separately:
+
+```bash
+python benchmark.py checkpoints/pythia-70m --device cuda --int8 --trace cuda.json
+nsys profile --trace=cuda,nvtx -o decode python benchmark.py checkpoints/pythia-70m --device cuda --int8 --nvtx
+```
+
+Check `matching_tokens` alongside throughput. A single early change can alter
+the rest of the continuation. Assess quality separately before deploying a
+quantized model. A ratio across different precisions and implementations
+cannot isolate a KV cache effect or predict a speedup on other hardware.
+
+### CPU smoke test
+
+Pythia-70M on a shared AMD EPYC 9V74 CPU, two PyTorch threads, default prompt
+and settings above. All rates are median decoded tokens per second.
+
+| LitGPT precision | HF FP32 | LitGPT | Matching token positions |
+| --- | ---: | ---: | ---: |
+| FP32 | 45.15 | 48.03 | 64/64 |
+| Dynamic INT8 | 46.33 | 239.09 | 3/64 |
+| Dynamic INT8 repeat under concurrent load | 27.35 | 118.45 | 3/64 |
+
+Shared compute affected both rates. The CPU trace recorded 1,600 dynamic
+quantized linear calls. CUDA and Nsight captures remain unverified.
